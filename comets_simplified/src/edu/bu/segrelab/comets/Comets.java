@@ -52,7 +52,7 @@ public class Comets implements CometsConstants,
 
 
 
-	private String versionString = "2.13.0 24 November 2026";
+	private String versionString = "2.13.1 10 December 2026";
 
 
 
