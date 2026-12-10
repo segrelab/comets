@@ -964,7 +964,6 @@ implements edu.bu.segrelab.comets.CometsConstants
 					for(int i=0;i<rxnFluxes.length;i++){
 						fluxesModel[i]=rxnFluxes[i].get(GRB.DoubleAttr.X);
 					}
-					System.out.println("Glucose flux MaxObj gurobi "+fluxesModel[27]);
 					ret=0;
 				} else {
 					//System.out.println("MAXIMIZE_OBJECTIVE_FLUX: Model is not feasible");
@@ -994,6 +993,8 @@ implements edu.bu.segrelab.comets.CometsConstants
 
 				rxnFluxes=model.getVars();
 				int optimstatus = model.get(GRB.IntAttr.Status);
+				// report the status of the max. objective LP, so an infeasible LP returns 4 as in the other optimizers
+				status = optimstatus;
 				if (optimstatus == GRB.Status.OPTIMAL) {
 					// now fix the objectives in the min abs. sum. model, then run that one.
 					for (int i = 0; i < objReactions.length; i++) {
@@ -1002,9 +1003,15 @@ implements edu.bu.segrelab.comets.CometsConstants
 					}
 					modelMin.optimize();
 
-					status = model.get(GRB.IntAttr.Status);
-
-					int optimstatus_minflux = model.get(GRB.IntAttr.Status);
+					// check the status of the min. abs. sum. model itself
+					int optimstatus_minflux = modelMin.get(GRB.IntAttr.Status);
+					if (optimstatus_minflux != GRB.Status.OPTIMAL) {
+						// The warm-started solve can wrongly report this LP infeasible (seen with iJO1366
+						// in dFBA). Discard the warm start and solve it again from scratch.
+						modelMin.reset();
+						modelMin.optimize();
+						optimstatus_minflux = modelMin.get(GRB.IntAttr.Status);
+					}
 					if (optimstatus_minflux == GRB.Status.OPTIMAL) {
 						// save the new fluxes.
 						modelMinVars =modelMin.getVars();
@@ -1014,14 +1021,21 @@ implements edu.bu.segrelab.comets.CometsConstants
 						//System.out.println("Glucose flux MinAbs gurobi "+fluxesModel[27]);
 						ret=0;
 					}else {
-						//Do nothing, the maximization is OK
+						//The min. abs. sum. LP failed: keep the max. objective fluxes, as in FBAOptimizerGlop and FBAOptimizerManyLP.
+						for(int i=0;i<rxnFluxes.length;i++){
+							fluxesModel[i]=rxnFluxes[i].get(GRB.DoubleAttr.X);
+						}
+						ret=0;
 						//System.out.println("MAX_OBJECTIVE_MIN_TOTAL: Min_total, Model is not feasible");
 						//for(int i=0;i<rxnFluxes.length;i++){
 						//	fluxesModel[i]=0;
 						//}
 					}
 				}else {
-					//Do nothing, the maximization is OK
+					//The max. objective LP is not feasible: no fluxes, as in the MAXIMIZE_OBJECTIVE_FLUX case.
+					for(int i=0;i<fluxesModel.length;i++){
+						fluxesModel[i]=0;
+					}
 					//System.out.println("MAX_OBJECTIVE_MIN_TOTAL: Max_obj, Model is not feasible");
 					//for(int i=0;i<rxnFluxes.length;i++){
 					//	fluxesModel[i]=0;
@@ -1159,7 +1173,6 @@ implements edu.bu.segrelab.comets.CometsConstants
 		double[] res = new double[objs.length];
 		for (int i = 0; i < objs.length; i ++) {
 			res[i] = getObjectiveSolution(objs[i]);
-			System.out.println("here"+res[i]);
 		}
 		return res;
 	}

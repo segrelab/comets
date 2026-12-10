@@ -5,6 +5,7 @@ import com.google.ortools.Loader;
 import com.google.ortools.linearsolver.MPConstraint;
 import com.google.ortools.linearsolver.MPObjective;
 import com.google.ortools.linearsolver.MPSolver;
+import com.google.ortools.linearsolver.MPSolverParameters;
 import com.google.ortools.linearsolver.MPVariable;
 
 import java.util.Arrays;
@@ -57,6 +58,13 @@ implements edu.bu.segrelab.comets.CometsConstants
 	private MPSolver.ResultStatus resultStatusMinSumAbs;
 	
 	private boolean runSuccess;
+	/** Time limit of a warm-started GLOP solve, in ms; see solveRobust(). */
+	private static final long WARM_SOLVE_TIME_LIMIT_MS = 10000;
+	/** Relative half-widths of the window the objective flux is fixed to in pFBA retries, tried in order. */
+	private static final double[] PFBA_OBJECTIVE_REL_TOLS = {0.0, 1e-9, 1e-7, 1e-6};
+	/** GLOP parameters with presolve off, for pFBA retries. */
+	private final MPSolverParameters noPresolveParams;
+
 	private int numMetabs;
 	private int numRxns;
 	private int objIndex;
@@ -82,6 +90,9 @@ implements edu.bu.segrelab.comets.CometsConstants
 		//Loader.loadNativeLibraries();
 		solverMinSumAbs=MPSolver.createSolver("GLOP");
 		objectiveMinSumAbs = solverMinSumAbs.objective();
+		noPresolveParams = new MPSolverParameters();
+		noPresolveParams.setIntegerParam(MPSolverParameters.IntegerParam.PRESOLVE,
+				MPSolverParameters.PresolveValues.PRESOLVE_OFF.swigValue());
 		
 	}
 
@@ -225,7 +236,7 @@ implements edu.bu.segrelab.comets.CometsConstants
 		// the usual, just max the objective
 		case FBAModel.MAXIMIZE_OBJECTIVE_FLUX:
 			objective.setMaximization();
-			resultStatus = solver.solve();
+			resultStatus = solveRobust(solver);
 			readFluxes(rxnFluxes);
 			//System.out.println("Biomass flux 1 "+rxnFluxes[objIndex-1].solutionValue());
 			//System.out.println("Glucose flux MaxObj glop "+fluxes[27]);
@@ -233,16 +244,31 @@ implements edu.bu.segrelab.comets.CometsConstants
 		//Parsimonious FBA
 		case FBAModel.MAX_OBJECTIVE_MIN_TOTAL:
 			objective.setMaximization();
-			resultStatus = solver.solve();
+			resultStatus = solveRobust(solver);
 			//System.out.print(resultStatus);
 			//System.out.print("1\n");
 			readFluxes(rxnFluxes);
 			
 			if (resultStatus == MPSolver.ResultStatus.OPTIMAL)
 			{
-				biomassConstraintExpressionsMinSumAbs.setBounds(rxnFluxes[objIndex-1].solutionValue(),rxnFluxes[objIndex-1].solutionValue());
+				// Fix the objective flux at its optimal value and minimize the sum of absolute fluxes.
+				double objValue = rxnFluxes[objIndex-1].solutionValue();
 				objectiveMinSumAbs.setMinimization();
-				resultStatus = solverMinSumAbs.solve();
+				biomassConstraintExpressionsMinSumAbs.setBounds(objValue, objValue);
+				resultStatus = solveRobust(solverMinSumAbs);
+				// With genome-scale models GLOP sometimes reports this LP infeasible although the
+				// max. objective solution is feasible for it. This comes from GLOP's presolve and
+				// from GLOP's optimum being accurate only to its feasibility tolerance. So solve it
+				// again from scratch without presolve, widening the objective window a little
+				// at a time if needed.
+				for (int k = 0; k < PFBA_OBJECTIVE_REL_TOLS.length && resultStatus != MPSolver.ResultStatus.OPTIMAL; k++)
+				{
+					double d = PFBA_OBJECTIVE_REL_TOLS[k] * Math.max(1.0, Math.abs(objValue));
+					biomassConstraintExpressionsMinSumAbs.setBounds(objValue - d, objValue + d);
+					solverMinSumAbs.reset();
+					solverMinSumAbs.setTimeLimit(0);
+					resultStatus = solverMinSumAbs.solve(noPresolveParams);
+				}
 				//System.out.print(resultStatus);
 				//System.out.print("2\n");
 				//Here we will ignore pFBA if it is infeasible. 
@@ -270,6 +296,30 @@ implements edu.bu.segrelab.comets.CometsConstants
 		//}
 
 		return status;
+	}
+
+	/**
+	 * Solves an LP with GLOP and recovers from failed warm-started solves.
+	 * <p>
+	 * GLOP warm-starts every solve from the basis of the previous one. In long dFBA runs
+	 * with a genome-scale model this occasionally fails: the solve returns ABNORMAL for a
+	 * feasible LP, or the simplex does not terminate at all (seen with iJO1366 pFBA).
+	 * A cold solve of the same LP succeeds in well under a second. So the first, warm
+	 * solve gets a time limit, and if it does not end OPTIMAL or INFEASIBLE, the solver
+	 * state is cleared with reset() and the LP is solved again from scratch, without
+	 * a time limit.
+	 * @param s the solver to run
+	 * @return the result status of the last solve
+	 */
+	private static MPSolver.ResultStatus solveRobust(MPSolver s)
+	{
+		s.setTimeLimit(WARM_SOLVE_TIME_LIMIT_MS);
+		MPSolver.ResultStatus st = s.solve();
+		if (st == MPSolver.ResultStatus.OPTIMAL || st == MPSolver.ResultStatus.INFEASIBLE)
+			return st;
+		s.reset();
+		s.setTimeLimit(0); // 0 means no time limit in OR-Tools
+		return s.solve();
 	}
 
 	/**
@@ -388,6 +438,7 @@ implements edu.bu.segrelab.comets.CometsConstants
 			return PARAMS_ERROR;
 
 		for (int i=0; i<ub.length; i++) rxnFluxes[i].setUb(ub[i]); //Attention, the annoying 1-n to 0-n-1 conversion again!
+		for (int i=0; i<ub.length; i++) rxnFluxesMinSumAbs[i].setUb(ub[i]); //keep the pFBA LP in step
 		
 		return PARAMS_OK;
 	}
@@ -397,6 +448,7 @@ implements edu.bu.segrelab.comets.CometsConstants
 			return PARAMS_ERROR;
 
 		for (int i=0; i<lb.length; i++) rxnFluxes[i].setLb(lb[i]); //Attention, the annoying 1-n to 0-n-1 conversion again!
+		for (int i=0; i<lb.length; i++) rxnFluxesMinSumAbs[i].setLb(lb[i]); //keep the pFBA LP in step
 			
 		return PARAMS_OK;
 	}
