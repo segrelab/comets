@@ -114,6 +114,10 @@ implements edu.bu.segrelab.comets.CometsConstants
 
 	private ParametricLP fbaLP;      // max/min c^T v  s.t. S v = 0, l <= v <= u
 	private ParametricLP pfbaLP;     // min sum(p+q)  s.t. S p - S q = 0, objective flux fixed
+	/** Relative half-widths of the window the objective flux is fixed to in pFBA retries, as in FBAOptimizerGlop. */
+	private static final double[] PFBA_OBJECTIVE_REL_TOLS = {0.0, 1e-9, 1e-7, 1e-6};
+	private long nPfbaRetries = 0;   // cold pFBA re-solves
+	private long nPfbaFallbacks = 0; // steps where pFBA still failed and the max-objective fluxes were kept
 
 	private double[] fluxes;
 	private double[] work;           // structural solution of the FBA LP
@@ -342,7 +346,25 @@ implements edu.bu.segrelab.comets.CometsConstants
 				pUpper[n + j] = Math.max(-lo, 0.0);
 			}
 			int st2 = pfbaLP.solve(pLower, pUpper, pWork);
-			//Here we will ignore pFBA if it is infeasible, as in FBAOptimizerGlop.
+			// With genome-scale models GLOP sometimes reports this LP infeasible although the
+			// max. objective solution is feasible for it (see FBAOptimizerGlop). Then COMETS kept
+			// the max-objective fluxes, which made the run depend on rounding. As in FBAOptimizerGlop,
+			// solve it again from scratch, widening the objective window a little at a time if needed.
+			final double objValue = work[objIndex - 1];
+			for (int k = 0; k < PFBA_OBJECTIVE_REL_TOLS.length && st2 != LP_OPTIMAL; k++)
+			{
+				double d = PFBA_OBJECTIVE_REL_TOLS[k] * Math.max(1.0, Math.abs(objValue));
+				int j = objIndex - 1;
+				pLower[j] = Math.max(objValue - d, 0.0);
+				pUpper[j] = Math.max(objValue + d, 0.0);
+				pLower[n + j] = Math.max(-(objValue + d), 0.0);
+				pUpper[n + j] = Math.max(-(objValue - d), 0.0);
+				st2 = pfbaLP.solveCold(pLower, pUpper, pWork);
+				nPfbaRetries++;
+			}
+			if (st2 != LP_OPTIMAL)
+				nPfbaFallbacks++;
+			//Here we will ignore pFBA if it is still not solved, as in FBAOptimizerGlop.
 			if (st2 == LP_OPTIMAL)
 			{
 				for (int j = 0; j < n; j++)
@@ -545,7 +567,8 @@ implements edu.bu.segrelab.comets.CometsConstants
 	 */
 	public String getStatistics()
 	{
-		return "FBA: " + fbaLP.statistics() + "; pFBA: " + pfbaLP.statistics();
+		return "FBA: " + fbaLP.statistics() + "; pFBA: " + pfbaLP.statistics()
+				+ "; pFBA cold retries " + nPfbaRetries + ", fallbacks to max-objective fluxes " + nPfbaFallbacks;
 	}
 
 	/*
@@ -780,7 +803,24 @@ implements edu.bu.segrelab.comets.CometsConstants
 		/**
 		 * Solves the LP with GLOP, verifies the returned basis and adds it to the pool.
 		 */
+		/**
+		 * Solves from scratch: clears GLOP's warm-start state, skips the warm basis, the pool and the
+		 * infeasibility cache, and does not record an infeasible result in that cache (a cold retry is
+		 * only made after a solve that should not have failed).
+		 */
+		int solveCold(double[] lo, double[] hi, double[] out)
+		{
+			if (solver != null)
+				solver.reset();
+			return repair(lo, hi, out, false);
+		}
+
 		private int repair(double[] lo, double[] hi, double[] out)
+		{
+			return repair(lo, hi, out, true);
+		}
+
+		private int repair(double[] lo, double[] hi, double[] out, boolean cacheInfeasible)
 		{
 			final LPStructure s = structure;
 			final int nS = s.nStruct;
@@ -797,7 +837,8 @@ implements edu.bu.segrelab.comets.CometsConstants
 			MPSolver.ResultStatus rs = solver.solve(params);
 			if (rs == MPSolver.ResultStatus.INFEASIBLE)
 			{
-				s.infeasible.add(lo, hi);
+				if (cacheInfeasible)
+					s.infeasible.add(lo, hi);
 				nInfeasible++;
 				return LP_INFEASIBLE;
 			}
